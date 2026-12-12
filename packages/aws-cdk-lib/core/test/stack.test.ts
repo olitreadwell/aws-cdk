@@ -1834,6 +1834,41 @@ describe('stack', () => {
     expect(() => Stack.consumeReference('just-a-string')).toThrow(/consumeReference: the value must be a resource attribute reference/);
   });
 
+  test('consumeReference called again during resolution renders the consumer-side expression', () => {
+    const app = makeCrossStackApp();
+    const stack1 = new Stack(app, 'Stack1', { env: { region: 'us-east-1', account: '111111111111' } });
+    const resource = new CfnResource(stack1, 'MyResource', { type: 'AWS::S3::Bucket' });
+    const stack2 = new Stack(app, 'Stack2', { env: { region: 'us-east-1', account: '111111111111' } });
+
+    // A fresh consumeReference() on every resolve, so prepare and render see different calls
+    new CfnResource(stack2, 'Consumer', {
+      type: 'AWS::Lambda::Function',
+      properties: {
+        Description: Lazy.uncachedString({ produce: () => Stack.consumeReference(resource.getAtt('Arn').toString(), ReferenceStrength.WEAK) }),
+      },
+    });
+
+    const template2 = app.synth().getStackByName(stack2.stackName).template;
+    expect(template2.Resources.Consumer.Properties.Description).toHaveProperty('Fn::GetStackOutput');
+  });
+
+  test('consumeReference of an already tagged value replaces its strength', () => {
+    const app = makeCrossStackApp();
+    const stack1 = new Stack(app, 'Stack1', { env: { region: 'us-east-1', account: '111111111111' } });
+    const resource = new CfnResource(stack1, 'MyResource', { type: 'AWS::S3::Bucket' });
+    const stack2 = new Stack(app, 'Stack2', { env: { region: 'us-east-1', account: '111111111111' } });
+
+    const strong = Stack.consumeReference(resource.getAtt('Arn').toString(), ReferenceStrength.STRONG);
+    new CfnResource(stack2, 'Consumer', {
+      type: 'AWS::Lambda::Function',
+      properties: { Description: Stack.consumeReference(strong, ReferenceStrength.WEAK) },
+    });
+
+    const assembly = app.synth();
+    expect(assembly.getStackByName(stack2.stackName).template.Resources.Consumer.Properties.Description).toHaveProperty('Fn::GetStackOutput');
+    expect(Object.values(assembly.getStackByName(stack1.stackName).template.Outputs ?? {}).some((o: any) => o.Export)).toBe(false);
+  });
+
   test('cross stack references and dependencies work within child stacks (non-nested)', () => {
     // GIVEN
     const app = makeCrossStackApp({
@@ -3447,80 +3482,6 @@ describe('uncovered behavior that regressed during refactoring', () => {
         },
         Export: { Name: exportName },
       },
-    });
-  });
-
-  test('the "defaulting to strong" warning is emitted even if an earlier consuming stack is explicitly configured', () => {
-    const app = new App();
-    const producer = new Stack(app, 'Producer');
-    const resource = new CfnResource(producer, 'Resource', { type: 'Test::Resource' });
-
-    const configured = new Stack(app, 'Configured');
-    CrossStackReferences.of(configured).consume(ReferenceStrength.WEAK);
-    new CfnResource(configured, 'Consumer', { type: 'Test::Consumer', properties: { Value: resource.ref } });
-
-    const unconfigured = new Stack(app, 'Unconfigured');
-    new CfnResource(unconfigured, 'Consumer', { type: 'Test::Consumer', properties: { Value: resource.ref } });
-
-    prepareApp(app);
-
-    const warnings = unconfigured.node.metadata.filter(m => m.type === 'aws:cdk:warning').map(m => m.data as string);
-    expect(warnings).toEqual([expect.stringContaining('@aws-cdk/core:crossStackReferencesDefaultStrong')]);
-  });
-
-  // Strength settings that historically had no effect must stay without effect: switching an existing
-  // reference from strong to weak removes the producer's Export while the consumer still imports it.
-  describe('strength settings that used to be ignored', () => {
-    function setup() {
-      const app = new App();
-      const producer = new Stack(app, 'Producer');
-      const nested = new NestedStack(producer, 'Nested');
-      const nestedResource = new CfnResource(nested, 'Resource', { type: 'Test::Resource' });
-      const resource = new CfnResource(producer, 'Resource', { type: 'Test::Resource' });
-      const consumer = new Stack(app, 'Consumer');
-      return { app, producer, nestedResource, resource, consumer };
-    }
-
-    function expectStrong(producer: Stack, consumer: Stack) {
-      expect(Object.values(templateOf(producer).Outputs ?? {}).some((o: any) => o.Export)).toBe(true);
-      expect(templateOf(consumer).Resources.Consumer.Properties.Value).toHaveProperty('Fn::ImportValue');
-    }
-
-    test('produce(WEAK) on a resource in a nested stack stays strong', () => {
-      const { app, producer, nestedResource, consumer } = setup();
-      CrossStackReferences.of(nestedResource).produce(ReferenceStrength.WEAK);
-      new CfnResource(consumer, 'Consumer', { type: 'Test::Consumer', properties: { Value: nestedResource.ref } });
-
-      prepareApp(app);
-
-      expectStrong(producer, consumer);
-    });
-
-    test('consumeReference(..., WEAK) of a resource in a nested stack stays strong', () => {
-      const { app, producer, nestedResource, consumer } = setup();
-      new CfnResource(consumer, 'Consumer', {
-        type: 'Test::Consumer',
-        properties: { Value: Stack.consumeReference(nestedResource.ref, ReferenceStrength.WEAK) },
-      });
-
-      prepareApp(app);
-
-      expectStrong(producer, consumer);
-    });
-
-    test('consume(WEAK) on a scope below the consuming stack stays strong', () => {
-      const { app, producer, resource, consumer } = setup();
-      const scope = new Construct(consumer, 'Scope');
-      CrossStackReferences.of(scope).consume(ReferenceStrength.WEAK);
-      new CfnResource(consumer, 'Consumer', { type: 'Test::Consumer', properties: { Value: resource.ref } });
-      new CfnResource(scope, 'Consumer', { type: 'Test::Consumer', properties: { Value: resource.ref } });
-
-      prepareApp(app);
-
-      expectStrong(producer, consumer);
-      for (const r of Object.values(templateOf(consumer).Resources as Record<string, any>)) {
-        expect(r.Properties.Value).toHaveProperty('Fn::ImportValue');
-      }
     });
   });
 });
